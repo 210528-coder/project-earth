@@ -1,11 +1,14 @@
 "use strict";
 
 (() => {
-  const VERSION = "0.4.1";
+  const VERSION = "0.4.2";
   const TOTAL_BUDGET = 500;
   const ANNUAL_BUDGET = 100;
   const ADMIN_CAPACITY = 10;
   const COLLECTION_STORAGE_KEY = "project-earth-collection-v1";
+  const ANALYTICS_CONSENT_KEY = "project-earth-analytics-consent-v1";
+  const ANALYTICS_MEASUREMENT_ID = "G-489TQ684G7";
+  const ANALYTICS_PRODUCTION_HOST = "project-earth.wjh020328.workers.dev";
   const SECTORS = [
     { id: "water", name: "식수 및 위생", icon: "≈", color: "#53d6b1", metric: "안전한 물과 위생", initial: 42, location: "중심·외곽 농촌" },
     { id: "education", name: "교육", icon: "▤", color: "#77b9ef", metric: "교육 기회", initial: 45, location: "마을 학교" },
@@ -294,9 +297,154 @@
   let collection = { version: 1, completedRuns: 0, achievements: [], endings: [], strategyTypes: [] };
   let collectionError = "";
   let lastRunUnlocks = [];
+  let analyticsConsentPanel;
+  let analyticsSettingsButton;
+  let analyticsConsentStatus;
+  let analyticsEnabled = false;
+  let analyticsConfigured = false;
+  let analyticsScript = null;
+  let completionTracked = false;
+  let gameStarted = false;
 
   function clamp(value, min = 0, max = 100) {
     return Math.max(min, Math.min(max, value));
+  }
+
+  function isProductionAnalyticsOrigin() {
+    return globalThis.location?.protocol === "https:" &&
+      globalThis.location.hostname === ANALYTICS_PRODUCTION_HOST &&
+      globalThis.navigator?.webdriver !== true;
+  }
+
+  function setAnalyticsConsentStatus(message) {
+    if (analyticsConsentStatus) analyticsConsentStatus.textContent = message;
+  }
+
+  function persistAnalyticsConsent(value) {
+    try {
+      globalThis.localStorage?.setItem(ANALYTICS_CONSENT_KEY, value);
+    } catch (error) {
+      setAnalyticsConsentStatus("이 브라우저에 동의 설정을 저장하지 못했습니다. 현재 탭에서만 적용됩니다.");
+      console.warn("PROJECT EARTH 분석 동의 설정을 저장하지 못했습니다.", error);
+    }
+  }
+
+  function configureAnalyticsConsent() {
+    if (!isProductionAnalyticsOrigin()) return;
+    analyticsConsentPanel = document.getElementById("analytics-consent");
+    analyticsSettingsButton = document.getElementById("analytics-settings");
+    analyticsConsentStatus = document.getElementById("analytics-consent-status");
+    if (!analyticsConsentPanel || !analyticsSettingsButton) return;
+
+    analyticsSettingsButton.hidden = false;
+    let consent = null;
+    try {
+      consent = globalThis.localStorage?.getItem(ANALYTICS_CONSENT_KEY);
+    } catch (error) {
+      setAnalyticsConsentStatus("이 브라우저의 저장소를 읽지 못했습니다. 선택은 현재 탭에서만 적용됩니다.");
+      console.warn("PROJECT EARTH 분석 동의 설정을 읽지 못했습니다.", error);
+    }
+    if (consent === "granted") {
+      analyticsConsentPanel.hidden = true;
+      analyticsSettingsButton.setAttribute("aria-expanded", "false");
+      enableAnalytics();
+    } else {
+      analyticsConsentPanel.hidden = consent === "denied";
+      analyticsSettingsButton.setAttribute("aria-expanded", consent === "denied" ? "false" : "true");
+    }
+
+    analyticsSettingsButton.addEventListener("click", () => {
+      analyticsConsentPanel.hidden = !analyticsConsentPanel.hidden;
+      analyticsSettingsButton.setAttribute("aria-expanded", String(!analyticsConsentPanel.hidden));
+    });
+    analyticsConsentPanel.addEventListener("click", (event) => {
+      const button = event.target.closest("[data-analytics-consent]");
+      if (!button) return;
+      const consentChoice = button.dataset.analyticsConsent;
+      persistAnalyticsConsent(consentChoice === "accept" ? "granted" : "denied");
+      analyticsConsentPanel.hidden = true;
+      analyticsSettingsButton.setAttribute("aria-expanded", "false");
+      if (consentChoice === "accept") {
+        enableAnalytics();
+      } else {
+        disableAnalytics();
+      }
+    });
+  }
+
+  function enableAnalytics() {
+    if (!isProductionAnalyticsOrigin() || analyticsEnabled) return;
+    analyticsEnabled = true;
+    const dataLayer = globalThis.dataLayer = globalThis.dataLayer || [];
+    globalThis.gtag = globalThis.gtag || function () {
+      dataLayer.push(arguments);
+    };
+    if (analyticsConfigured) {
+      globalThis.gtag("consent", "update", {
+        analytics_storage: "granted",
+        ad_storage: "denied",
+        ad_user_data: "denied",
+        ad_personalization: "denied"
+      });
+    } else {
+      globalThis.gtag("js", new Date());
+      globalThis.gtag("config", ANALYTICS_MEASUREMENT_ID, {
+        send_page_view: false,
+        allow_google_signals: false,
+        allow_ad_personalization_signals: false,
+        page_location: `https://${ANALYTICS_PRODUCTION_HOST}/`,
+        page_title: "PROJECT EARTH"
+      });
+      trackAnalyticsEvent("page_view", {
+        page_location: `https://${ANALYTICS_PRODUCTION_HOST}/`,
+        page_title: "PROJECT EARTH"
+      });
+      analyticsConfigured = true;
+    }
+    if (analyticsScript) return;
+    analyticsScript = document.createElement("script");
+    analyticsScript.async = true;
+    analyticsScript.src = `https://www.googletagmanager.com/gtag/js?id=${ANALYTICS_MEASUREMENT_ID}`;
+    analyticsScript.onerror = () => {
+      analyticsEnabled = false;
+      analyticsScript = null;
+      setAnalyticsConsentStatus("분석 서비스를 불러오지 못했습니다. 게임은 계속 이용할 수 있습니다.");
+      console.warn("PROJECT EARTH Google Analytics 스크립트를 불러오지 못했습니다.");
+    };
+    document.head.append(analyticsScript);
+  }
+
+  function disableAnalytics() {
+    analyticsEnabled = false;
+    if (typeof globalThis.gtag === "function") {
+      globalThis.gtag("consent", "update", {
+        analytics_storage: "denied",
+        ad_storage: "denied",
+        ad_user_data: "denied",
+        ad_personalization: "denied"
+      });
+    }
+    Array.from(document.cookie.split(";")).forEach((cookie) => {
+      const name = cookie.split("=")[0].trim();
+      if (name === "_ga" || name.startsWith("_ga_")) {
+        document.cookie = `${name}=; Max-Age=0; Path=/; SameSite=Lax; Secure`;
+      }
+    });
+  }
+
+  function trackAnalyticsEvent(name, parameters = {}) {
+    if (!analyticsEnabled || typeof globalThis.gtag !== "function") return;
+    globalThis.gtag("event", name, parameters);
+  }
+
+  function trackGameCompletion(gameState) {
+    if (completionTracked || gameState?.phase !== "report") return;
+    completionTracked = true;
+    const ending = getCountryEnding(gameState);
+    const strategyType = getStrategyType(gameState);
+    trackAnalyticsEvent("game_complete", { year: gameState.year });
+    trackAnalyticsEvent("ending_unlock", { ending_id: ending.id });
+    trackAnalyticsEvent("strategy_type", { strategy_code: strategyType.code });
   }
 
   function escapeHtml(value) {
@@ -1596,7 +1744,7 @@
     const discoveredTypes = new Set(collection.strategyTypes);
     app.innerHTML = `<section class="screen collection-screen">
       ${renderHeader()}
-      <header class="collection-heading"><p class="eyebrow">YOUR LUMERIA ARCHIVE</p><h1>엔딩·업적 도감</h1><p>플레이 기록은 이 브라우저에만 저장됩니다. 회원가입이나 서버 전송은 없습니다.</p></header>
+      <header class="collection-heading"><p class="eyebrow">YOUR LUMERIA ARCHIVE</p><h1>엔딩·업적 도감</h1><p>도감 기록은 이 브라우저에만 저장됩니다. 분석 데이터는 별도 동의를 한 경우에만 전송됩니다.</p></header>
       ${collectionError ? `<p class="storage-notice" role="status">${escapeHtml(collectionError)}</p>` : ""}
       <section class="collection-stats"><span>완료한 여정 <b>${collection.completedRuns}</b></span><span>업적 <b>${earnedAchievements.size} / ${ACHIEVEMENTS.length}</b></span><span>국가 엔딩 <b>${discoveredEndings.size} / ${COUNTRY_ENDINGS.length}</b></span><span>전략 유형 <b>${discoveredTypes.size} / ${Object.keys(TYPE_PROFILES).length}</b></span></section>
       <section class="collection-section"><h2>업적</h2><div class="collection-grid">${ACHIEVEMENTS.map((item) => {
@@ -2080,7 +2228,7 @@
     return renderGame();
   }
 
-  async function copyResult() {
+  async function copyResult(trackShare = false) {
     const text = getShareText(stateRef.current);
     try {
       if (navigator.clipboard?.writeText) {
@@ -2098,6 +2246,7 @@
         if (!copied) throw new Error("브라우저가 클립보드 복사를 허용하지 않았습니다.");
       }
       notice = "결과를 클립보드에 복사했습니다.";
+      if (trackShare) trackAnalyticsEvent("result_share");
     } catch (error) {
       notice = "클립보드 복사가 차단됐습니다. 상세 결과에서 내용을 확인해 주세요.";
     }
@@ -2110,13 +2259,14 @@
       try {
         await navigator.share({ title: "PROJECT EARTH 결과", text });
         notice = "결과 공유를 완료했습니다.";
+        trackAnalyticsEvent("result_share");
       } catch (error) {
         if (error.name !== "AbortError") notice = "공유를 완료하지 못했습니다. 결과 텍스트 복사를 사용해 주세요.";
       }
       render();
       return;
     }
-    await copyResult();
+    await copyResult(true);
   }
 
   function handleClick(event) {
@@ -2143,12 +2293,23 @@
       lastRunUnlocks = [];
       stateRef.current = createInitialState();
       activeSectorId = "water";
+      completionTracked = false;
+      if (gameStarted || action === "replay") trackAnalyticsEvent("game_restart");
+      gameStarted = true;
+      trackAnalyticsEvent("game_start");
     } else if (action === "select-sector") {
       activeSectorId = button.dataset.sector;
     } else if (action === "choose") {
       const result = applyChoice(gameState, button.dataset.sector, button.dataset.choice);
       if (!result.ok) notice = result.error;
-      else stateRef.current = result.state;
+      else {
+        stateRef.current = result.state;
+        trackAnalyticsEvent("policy_select", {
+          year: gameState.year,
+          policy_category: button.dataset.sector,
+          policy_id: button.dataset.choice
+        });
+      }
     } else if (action === "government-choice") {
       const result = applyGovernmentNegotiation(gameState, button.dataset.negotiation, button.dataset.choice);
       if (!result.ok) notice = result.error;
@@ -2173,6 +2334,7 @@
         if (result.state.phase === "report") {
           const recorded = recordCompletedRun(result.state);
           if (!recorded.ok) notice = recorded.error;
+          trackGameCompletion(result.state);
         }
       }
     } else if (action === "copy-result") {
@@ -2201,6 +2363,7 @@
       const result = advanceYear(stateRef.current);
       if (result.ok) {
         stateRef.current = result.state;
+        trackAnalyticsEvent("year_complete", { year: result.state.year });
         render();
       }
     }
@@ -2209,6 +2372,7 @@
   function init() {
     app = document.getElementById("app");
     if (!app) throw new Error("게임 화면을 표시할 #app 요소를 찾을 수 없습니다.");
+    configureAnalyticsConsent();
     collection = loadCollection();
     app.addEventListener("click", handleClickWithProgress);
     render();
