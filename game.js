@@ -1,7 +1,7 @@
 "use strict";
 
 (() => {
-  const VERSION = "0.4.2";
+  const VERSION = "0.5.0";
   const TOTAL_BUDGET = 500;
   const ANNUAL_BUDGET = 100;
   const ADMIN_CAPACITY = 10;
@@ -25,6 +25,26 @@
     externalDependence: 35,
     internationalCooperation: 40
   };
+  const SUPPORT_METRIC_LABELS = {
+    localCapacity: "현지 행정 역량",
+    inclusion: "포용적 참여",
+    publicTrust: "주민 신뢰",
+    externalDependence: "외부 의존도",
+    internationalCooperation: "국제 협력"
+  };
+  const METRIC_DESCRIPTIONS = {
+    localCapacity: "현지 기관이 사업을 운영하고 이어갈 수 있는 역량",
+    inclusion: "취약 집단을 포함해 의사결정에 참여하는 정도",
+    publicTrust: "이해관계자 평가를 합산한 주민·공공 신뢰",
+    externalDependence: "외부 지원에 의존하는 정도. 낮을수록 자립에 유리",
+    internationalCooperation: "현지 우선순위에 기반한 국제 협력 수준"
+  };
+  const STAKEHOLDER_RELATIONS = [
+    { min: 65, label: "협력 기반이 탄탄함" },
+    { min: 50, label: "협의 가능" },
+    { min: 35, label: "관심과 우려가 공존" },
+    { min: 0, label: "신뢰 회복이 필요" }
+  ];
 
   const STAKEHOLDERS = [
     { id: "ruralFarmers", name: "농촌 주민·농민", weight: 18, initial: 42 },
@@ -305,9 +325,34 @@
   let analyticsScript = null;
   let completionTracked = false;
   let gameStarted = false;
+  let themeMode = "dark";
 
   function clamp(value, min = 0, max = 100) {
     return Math.max(min, Math.min(max, value));
+  }
+
+  function applyTheme() {
+    document.documentElement.dataset.theme = themeMode;
+  }
+
+  function loadTheme() {
+    try {
+      const savedTheme = globalThis.localStorage?.getItem("project-earth-theme-v1");
+      if (savedTheme === "light" || savedTheme === "dark") themeMode = savedTheme;
+    } catch (error) {
+      console.warn("PROJECT EARTH 테마 설정을 읽지 못했습니다.", error);
+    }
+    applyTheme();
+  }
+
+  function saveTheme() {
+    themeMode = themeMode === "dark" ? "light" : "dark";
+    applyTheme();
+    try {
+      globalThis.localStorage?.setItem("project-earth-theme-v1", themeMode);
+    } catch (error) {
+      console.warn("PROJECT EARTH 테마 설정을 저장하지 못했습니다.", error);
+    }
   }
 
   function isProductionAnalyticsOrigin() {
@@ -618,6 +663,12 @@
 
   function getGovernmentNegotiation(gameState) {
     if (gameState.currentNegotiation) return gameState.currentNegotiation;
+    if (gameState.phase === "game" && (
+      Object.keys(gameState.completed).length < 3 ||
+      gameState.currentOutcome ||
+      gameState.pendingYearEvents?.length ||
+      gameState.currentNegotiationResult
+    )) return null;
     if ((gameState.governmentNegotiations || []).some((item) => item.year === gameState.year)) return null;
     return GOVERNMENT_NEGOTIATIONS.find((negotiation) =>
       negotiation.year.includes(gameState.year) &&
@@ -626,14 +677,32 @@
   }
 
   function applyGovernmentNegotiation(gameState, negotiationId, choiceId) {
-    if (!gameState || gameState.phase !== "year-summary") return { ok: false, error: "협상은 연말에만 진행할 수 있습니다." };
-    const negotiation = GOVERNMENT_NEGOTIATIONS.find((item) => item.id === negotiationId);
+    if (!gameState || !["game", "year-summary"].includes(gameState.phase)) {
+      return { ok: false, error: "현재 진행 단계에서는 협상할 수 없습니다." };
+    }
+    if (gameState.phase === "game" && (
+      Object.keys(gameState.completed).length < 3 ||
+      gameState.currentOutcome ||
+      gameState.pendingYearEvents?.length
+    )) return { ok: false, error: "세 분야 대응과 현재 결과 확인을 마친 뒤 협상할 수 있습니다." };
+    if (gameState.currentNegotiationResult) return { ok: false, error: "협상 결과를 확인한 뒤 계속해 주세요." };
+    if ((gameState.governmentNegotiations || []).some((item) => item.year === gameState.year)) {
+      return { ok: false, error: "올해 협상은 이미 완료했습니다." };
+    }
+    const availableNegotiation = getGovernmentNegotiation(gameState);
+    if (!availableNegotiation || availableNegotiation.id !== negotiationId) {
+      return { ok: false, error: "현재 조건에서 가능한 협상이 없습니다." };
+    }
+    const negotiation = availableNegotiation;
     const choice = negotiation?.choices.find((item) => item.id === choiceId);
     if (!negotiation || !choice) return { ok: false, error: "유효한 협상 선택이 없습니다." };
     if (choice.cost > gameState.yearRemaining || choice.cost > gameState.totalRemaining) {
       return { ok: false, error: "협상에 필요한 예산이 부족합니다." };
     }
-    if (choice.effort > gameState.administrativeRemaining) {
+    const requiredEffort = choice.effort + (
+      gameState.phase === "game" ? getReservedAdminCapacity(gameState) : 0
+    );
+    if (requiredEffort > gameState.administrativeRemaining) {
       return { ok: false, error: "협상에 필요한 행정 여력이 부족합니다." };
     }
 
@@ -641,6 +710,11 @@
       Object.entries(choice.effects).map(([key, value]) => [key, value])
     ));
     nextState = applyStakeholderDeltas(nextState, choice.stakeholder);
+    const metricChanges = getMetricDeltas(gameState, nextState);
+    const stakeholderChanges = Object.fromEntries(Object.entries(choice.stakeholder).map(([id]) => [
+      id,
+      nextState.stakeholders[id] - gameState.stakeholders[id]
+    ]).filter(([, delta]) => delta !== 0));
     const record = {
       year: gameState.year,
       negotiationId,
@@ -658,7 +732,13 @@
         yearRemaining: nextState.yearRemaining - choice.cost,
         administrativeRemaining: nextState.administrativeRemaining - choice.effort,
         governmentNegotiations: [...(nextState.governmentNegotiations || []), record],
-        currentNegotiation: null
+        currentNegotiation: null,
+        currentNegotiationResult: {
+          ...record,
+          metricChanges,
+          stakeholderChanges,
+          effects: choice.effects
+        }
       },
       choice,
       negotiation
@@ -818,6 +898,7 @@
       randomSeed: seed >>> 0,
       yearConditions: { shock: null, shockLabel: "", administrativePenalty: 0 },
       yearForces: [],
+      pendingYearEvents: [],
       annualEvents: [],
       newsFeed: [],
       residentStories: Object.fromEntries(RESIDENTS.map((resident) => [resident.id, []])),
@@ -832,10 +913,12 @@
       yearStartMetrics: Object.fromEntries(SECTORS.map((sector) => [sector.id, sector.initial])),
       yearStartBudget: Math.min(ANNUAL_BUDGET, TOTAL_BUDGET),
       currentOutcome: null,
+      pendingYearEvents: [],
+      currentNegotiationResult: null,
       yearOutcomes: [],
-      lastCarryover: []
-      ,governmentNegotiations: []
-      ,currentNegotiation: null
+      lastCarryover: [],
+      governmentNegotiations: [],
+      currentNegotiation: null
     };
   }
 
@@ -959,46 +1042,54 @@
   }
 
   function getProjectedEffects(gameState, event, choice) {
-    const repeatCount = gameState.history.filter((item) => item.sector === event.sector).length;
-    const diminishingFactor = Math.max(0.45, 1 - repeatCount * 0.14);
+    let repeatCount = 0;
+    for (let year = gameState.year - 1; year > 0; year -= 1) {
+      if (!gameState.history.some((item) => item.year === year && item.sector === event.sector)) break;
+      repeatCount += 1;
+    }
+    const diminishingFactor = Math.max(0.6, 1 - repeatCount * 0.1);
+    const effects = {};
+    const addEffect = (key, delta) => {
+      effects[key] = (effects[key] || 0) + delta;
+    };
     const effectivePower = Math.max(0, Math.round(choice.power * diminishingFactor));
-    const effects = { [event.sector]: effectivePower };
+    addEffect(event.sector, effectivePower);
     const crossFactor = choice.approach === "infrastructure" ? 1 : choice.approach === "partnership" ? 0.8 : 0.5;
     Object.entries(SECTOR_LINKS[event.sector]).forEach(([target, weight]) => {
       const amount = Math.round(effectivePower * weight * crossFactor);
-      if (amount) effects[target] = (effects[target] || 0) + amount;
+      if (amount) addEffect(target, amount);
     });
 
     if (choice.approach === "evidence") {
-      effects.localCapacity = repeatCount < 2 ? 1 : 0;
+      addEffect("localCapacity", repeatCount < 2 ? 1 : 0);
     } else if (choice.approach === "infrastructure") {
-      effects.localCapacity = -2;
-      effects.inclusion = -2;
-      effects.externalDependence = 3;
-      if (event.sector === "water" && gameState.metrics.climate < 55) effects.climate = (effects.climate || 0) - 1;
+      addEffect("localCapacity", -2);
+      addEffect("inclusion", -2);
+      addEffect("externalDependence", 3);
+      if (event.sector === "water" && gameState.metrics.climate < 55) addEffect("climate", -1);
       if (event.sector === "agriculture" && (gameState.metrics.water < 55 || gameState.metrics.climate < 45)) {
-        effects.water = (effects.water || 0) - 2;
-        effects.climate = (effects.climate || 0) - 1;
+        addEffect("water", -2);
+        addEffect("climate", -1);
       }
       if (event.sector === "economy" && gameState.stakeholders.environmentCivilSociety < 55) {
-        effects.climate = (effects.climate || 0) - 2;
-        effects.inclusion -= 1;
+        addEffect("climate", -2);
+        addEffect("inclusion", -1);
       }
       if (event.sector === "climate" && gameState.supportMetrics.inclusion < 45) {
-        effects.agriculture = (effects.agriculture || 0) - 1;
+        addEffect("agriculture", -1);
       }
     } else {
-      effects.localCapacity = Math.max(1, Math.round(3 * diminishingFactor));
-      effects.inclusion = Math.max(1, Math.round(2 * diminishingFactor));
-      effects.externalDependence = Math.min(-1, Math.round(-2 * diminishingFactor));
-      effects.internationalCooperation = 1;
+      addEffect("localCapacity", Math.max(1, Math.round(3 * diminishingFactor)));
+      addEffect("inclusion", Math.max(1, Math.round(2 * diminishingFactor)));
+      addEffect("externalDependence", Math.min(-1, Math.round(-2 * diminishingFactor)));
+      addEffect("internationalCooperation", 1);
     }
 
     const previousYearDecision = [...gameState.history].reverse().find(
       (item) => item.year === gameState.year - 1 && item.sector === event.sector
     );
     const synergy = Boolean(previousYearDecision && previousYearDecision.approach !== choice.approach);
-    if (synergy) effects[event.sector] += 1;
+    if (synergy) addEffect(event.sector, 1);
     return { effects, synergy, repeatCount, diminishingFactor };
   }
 
@@ -1031,6 +1122,40 @@
     };
   }
 
+  function getMetricDeltas(beforeState, afterState) {
+    const deltas = {};
+    for (const [key, value] of Object.entries(afterState.metrics)) {
+      const delta = value - beforeState.metrics[key];
+      if (delta) deltas[key] = delta;
+    }
+    for (const [key, value] of Object.entries(afterState.supportMetrics)) {
+      const delta = value - beforeState.supportMetrics[key];
+      if (delta) deltas[key] = delta;
+    }
+    return deltas;
+  }
+
+  function getStakeholderReasons(approach, sectorId, deltas) {
+    const targets = TARGET_GROUPS[sectorId];
+    return Object.fromEntries(Object.entries(deltas).filter(([, delta]) => delta !== 0).map(([id, delta]) => {
+      let reason;
+      if (approach === "evidence") {
+        reason = targets.includes(id) && delta < 0
+          ? "조사와 확인에 시간이 들어 즉시 서비스가 늘지 않았습니다."
+          : "현황 자료를 확인해 행정 계획과 지원 우선순위를 조정했습니다.";
+      } else if (approach === "infrastructure") {
+        reason = delta < 0
+          ? "시설 확충에 따른 접근 격차·환경·운영 부담이 반영됐습니다."
+          : "시설과 서비스 접근 확대에 대한 반응이 반영됐습니다.";
+      } else {
+        reason = delta < 0
+          ? "협의 과정에서 참여 범위와 우선순위에 대한 우려가 남았습니다."
+          : "공동 계획과 운영 참여에 대한 반응이 반영됐습니다.";
+      }
+      return [id, reason];
+    }));
+  }
+
   function nextRandom(seed) {
     const nextSeed = (Math.imul(seed >>> 0, 1664525) + 1013904223) >>> 0;
     return { seed: nextSeed, value: nextSeed / 0x100000000 };
@@ -1039,6 +1164,7 @@
   function applyChoice(gameState, sectorId, choiceId) {
     if (!gameState || gameState.phase !== "game") return { ok: false, error: "진행 중인 연도가 없습니다." };
     if (gameState.currentOutcome) return { ok: false, error: "먼저 현재 결정의 결과를 확인해 주세요." };
+    if (gameState.pendingYearEvents?.length) return { ok: false, error: "올해의 주요 사건을 확인한 뒤 정책을 선택해 주세요." };
     if (gameState.completed[sectorId]) return { ok: false, error: "이 분야는 이미 올해 대응했습니다." };
 
     const event = getEvent(gameState.year, sectorId);
@@ -1099,6 +1225,12 @@
 
     const effectState = applyEffectMap(gameState, actualEffects);
     let nextState = applyStakeholderDeltas(effectState, actualStakeholderDeltas);
+    const metricChanges = getMetricDeltas(gameState, nextState);
+    const realizedStakeholderChanges = Object.fromEntries(STAKEHOLDERS.map((group) => [
+      group.id,
+      nextState.stakeholders[group.id] - gameState.stakeholders[group.id]
+    ]).filter(([, delta]) => delta !== 0));
+    const stakeholderReasons = getStakeholderReasons(choice.approach, sectorId, realizedStakeholderChanges);
     const maintenanceAnnualCost = choice.approach === "infrastructure" && cost > 0 && outcomeStatus !== "failed"
       ? Math.max(1, Math.ceil(cost * 0.1 * (outcomeStatus === "partial" ? 0.5 : 1)))
       : 0;
@@ -1128,15 +1260,8 @@
       opportunity: choice.opportunity,
       risk: choice.risk,
       effects: actualEffects,
-      realizedImpact: Object.entries(actualEffects).reduce((sum, [key]) => {
-        const before = Object.hasOwn(gameState.metrics, key)
-          ? gameState.metrics[key]
-          : gameState.supportMetrics[key];
-        const after = Object.hasOwn(nextState.metrics, key)
-          ? nextState.metrics[key]
-          : nextState.supportMetrics[key];
-        return sum + Math.abs(after - before);
-      }, 0),
+      realizedImpact: Object.values(metricChanges).reduce((sum, delta) => sum + Math.abs(delta), 0),
+      metricChanges,
       delayedEffects,
       synergy: projected.synergy,
       status: outcomeStatus,
@@ -1144,7 +1269,8 @@
       riskLevel: riskAssessment.level,
       riskFactors: riskAssessment.factors,
       failureCause: outcomeStatus === "success" ? "" : failureCause,
-      stakeholderChanges: actualStakeholderDeltas,
+      stakeholderChanges: realizedStakeholderChanges,
+      stakeholderReasons,
       maintenanceAnnualCost,
       residentReaction: outcomeStatus === "failed"
         ? `${STAKEHOLDERS.find((group) => group.id === TARGET_GROUPS[sectorId][0]).name}의 기대에 미치지 못해 신뢰가 떨어졌습니다.`
@@ -1200,12 +1326,14 @@
           risk: choice.risk,
           effects: actualEffects,
           realizedImpact: outcome.realizedImpact,
+          metricChanges,
           delayedEffects,
           synergy: projected.synergy,
           status: outcomeStatus,
           riskPercent: riskAssessment.percent,
           failureCause: outcome.failureCause,
-          stakeholderChanges: actualStakeholderDeltas,
+          stakeholderChanges: realizedStakeholderChanges,
+          stakeholderReasons,
           maintenanceAnnualCost
         }
       ],
@@ -1416,6 +1544,7 @@
 
   function continueAfterSummary(gameState) {
     if (gameState.phase !== "year-summary") return { ok: false, error: "연간 요약 화면이 아닙니다." };
+    if (gameState.currentNegotiationResult) return { ok: false, error: "협상 결과를 확인한 뒤 다음 연도로 이동해 주세요." };
     if (gameState.year >= 5) return { ok: true, state: { ...gameState, phase: "report" } };
     const nextYear = gameState.year + 1;
     const due = gameState.pendingEffects.filter((item) => item.dueYear <= nextYear);
@@ -1431,6 +1560,7 @@
     nextState = { ...nextState, year: nextYear };
     let specialEvent = null;
     const annualEvents = [...nextState.annualEvents];
+    const yearEvents = [];
     if (shockResult.shock) {
       const event = {
         id: `shock-${nextYear}-${shockResult.shock}`,
@@ -1440,9 +1570,11 @@
         headline: `${shockResult.shockLabel}: 서비스와 생계에 파급`,
         body: "외부 여건 변화가 지표와 이해관계자 평가에 반영됐습니다. 피해 규모는 현재의 국가 여건과 선택 기록에 따라 달라집니다.",
         effects: shockResult.effects,
+        stakeholderChanges: shockResult.stakeholderChanges,
         comments: getEventComments(preShockState, shockResult.state)
       };
       annualEvents.push(event);
+      yearEvents.push(event);
       nextState = { ...nextState, annualEvents, newsFeed: [...nextState.newsFeed, event] };
     }
     const rareResult = getEligibleRareEvent(nextState);
@@ -1450,6 +1582,7 @@
     if (rareResult.event) {
       specialEvent = rareResult.event;
       annualEvents.push(specialEvent);
+      yearEvents.push(specialEvent);
       nextState = { ...nextState, annualEvents, newsFeed: [...nextState.newsFeed, specialEvent] };
     }
     const operations = settleOperations(nextState, nextYear);
@@ -1485,6 +1618,7 @@
         completed: {},
         pendingEffects: pending,
         currentOutcome: null,
+        pendingYearEvents: yearEvents,
         lastCarryover: due,
         yearForces,
         yearConditions: {
@@ -1669,7 +1803,7 @@
           <div class="brand-mark" aria-hidden="true">◎</div>
           <div><p class="brand-name">PROJECT EARTH</p><p class="brand-subtitle">국제개발협력 전략 시뮬레이션</p></div>
         </div>
-        <div class="topbar-meta"><span class="fiction-chip">가상 시나리오</span><span class="version-chip">v${VERSION}</span></div>
+        <div class="topbar-meta"><span class="fiction-chip">가상 시나리오</span><span class="version-chip">v${VERSION}</span><button class="theme-toggle" type="button" data-action="toggle-theme" aria-label="${themeMode === "dark" ? "라이트 모드로 전환" : "다크 모드로 전환"}">${themeMode === "dark" ? "밝은 화면" : "어두운 화면"}</button></div>
       </header>
     `;
   }
@@ -1684,14 +1818,14 @@
         ${renderHeader()}
         <div class="hero">
           <div class="hero-copy">
-            <p class="eyebrow">A DEVELOPMENT STRATEGY SIMULATION</p>
+            <p class="eyebrow">국제개발협력 전략 시뮬레이션</p>
             <h1 class="hero-title">PROJECT<br>EARTH<span>모든 선택에는 대가가 따른다.</span></h1>
             <p class="hero-lede">한 나라의 발전은 한 가지 사업만으로 이루어지지 않습니다.<br><strong>여섯 분야, 서른 번의 결정.</strong><br>당신은 무엇을 연결하고 무엇을 감수할까요?</p>
             <p class="hero-promise">당신의 선택이 누군가의 미래를 바꾼다.</p>
             <div class="hero-actions"><button class="primary-button" data-action="start-game">개발 프로젝트 시작 <span aria-hidden="true">→</span></button><button class="secondary-button" data-action="view-collection">엔딩·업적 도감</button><span class="hero-note">약 15–25분 · 5년 · 30개 핵심 사건</span></div>
           </div>
           <div class="landing-brief">
-            <div class="brief-signal"><span></span> NATIONAL DEVELOPMENT BRIEF</div>
+            <div class="brief-signal"><span></span> 루메리아 국가 현황 보고</div>
             <h2>루메리아<br><em>생존과 발전 사이</em></h2>
             <p>제한된 예산으로 여섯 분야를 함께 지원하고, 선택의 파급효과를 마주하세요.</p>
             <div class="brief-stats"><span><small>5년 총예산</small><strong>500억 원</strong></span><span><small>연간 집행 한도</small><strong>100억 원</strong></span></div>
@@ -1744,7 +1878,7 @@
     const discoveredTypes = new Set(collection.strategyTypes);
     app.innerHTML = `<section class="screen collection-screen">
       ${renderHeader()}
-      <header class="collection-heading"><p class="eyebrow">YOUR LUMERIA ARCHIVE</p><h1>엔딩·업적 도감</h1><p>도감 기록은 이 브라우저에만 저장됩니다. 분석 데이터는 별도 동의를 한 경우에만 전송됩니다.</p></header>
+      <header class="collection-heading"><p class="eyebrow">루메리아 기록</p><h1>엔딩·업적 도감</h1><p>도감 기록은 이 브라우저에만 저장됩니다. 분석 데이터는 별도 동의를 한 경우에만 전송됩니다.</p></header>
       ${collectionError ? `<p class="storage-notice" role="status">${escapeHtml(collectionError)}</p>` : ""}
       <section class="collection-stats"><span>완료한 여정 <b>${collection.completedRuns}</b></span><span>업적 <b>${earnedAchievements.size} / ${ACHIEVEMENTS.length}</b></span><span>국가 엔딩 <b>${discoveredEndings.size} / ${COUNTRY_ENDINGS.length}</b></span><span>전략 유형 <b>${discoveredTypes.size} / ${Object.keys(TYPE_PROFILES).length}</b></span></section>
       <section class="collection-section"><h2>업적</h2><div class="collection-grid">${ACHIEVEMENTS.map((item) => {
@@ -1773,50 +1907,52 @@
     return "진행 대기";
   }
 
+  function formatDelta(delta) {
+    return `${delta > 0 ? "+" : ""}${delta}`;
+  }
+
+  function getMetricLabel(id) {
+    return SECTORS.find((sector) => sector.id === id)?.name || SUPPORT_METRIC_LABELS[id] || id;
+  }
+
+  function getLatestMetricDelta(gameState, metricId) {
+    return [...gameState.history].reverse().find((item) => item.metricChanges?.[metricId])?.metricChanges[metricId] || 0;
+  }
+
+  function getLatestStakeholderDecision(gameState, stakeholderId) {
+    return [...gameState.history].reverse().find((item) => item.stakeholderChanges?.[stakeholderId]);
+  }
+
   function renderTopStatus(gameState) {
     const completed = Object.keys(gameState.completed).length;
     return `
-      <section class="command-bar">
-        <div class="command-cell year-cell"><span>연도 · 발전 단계</span><strong>YEAR ${gameState.year} / 05 <small>${STAGES[gameState.year - 1]}</small></strong></div>
-        <div class="command-cell"><span>전체 잔여 예산</span><strong>${formatMoney(gameState.totalRemaining)}</strong></div>
-        <div class="command-cell"><span>올해 가용 예산</span><strong>${formatMoney(gameState.yearRemaining)} <small>/ ${formatMoney(gameState.yearAllocation)}</small></strong></div>
-        <div class="command-cell"><span>행정·현지 인력</span><strong>${gameState.administrativeRemaining} <small>/ ${gameState.administrativeCapacity} 여력</small></strong></div>
-        <div class="command-cell progress-cell"><span>올해 대응 진행</span><strong>${completed} / 6 분야</strong><div class="progress-track"><i style="width:${completed / 6 * 100}%"></i></div></div>
+      <section class="command-bar" aria-label="현재 사용 가능한 자원">
+        <div class="command-cell resource-year"><span>올해 사용 가능한 예산</span><strong>${formatMoney(gameState.yearRemaining)} <small>/ ${formatMoney(gameState.yearAllocation)}</small></strong><div class="progress-track"><i style="width:${gameState.yearAllocation ? ((gameState.yearAllocation - gameState.yearRemaining) / gameState.yearAllocation) * 100 : 100}%"></i></div></div>
+        <div class="command-cell resource-admin"><span>올해 행정력</span><strong>${gameState.administrativeRemaining} <small>/ ${gameState.administrativeCapacity}</small></strong><div class="progress-track"><i style="width:${gameState.administrativeCapacity ? (gameState.administrativeRemaining / gameState.administrativeCapacity) * 100 : 0}%"></i></div></div>
+        <div class="command-cell resource-progress"><span>올해 정책 진행</span><strong>${completed} / 6 분야</strong><div class="progress-track"><i style="width:${completed / 6 * 100}%"></i></div></div>
+        <div class="command-cell resource-total"><span>5년 누적 집행</span><strong>${formatMoney(gameState.totalBudget - gameState.totalRemaining)} <small>남은 전체 예산 ${formatMoney(gameState.totalRemaining)}</small></strong></div>
       </section>
     `;
   }
 
-  function renderSectorCards(gameState) {
-    return `
-      <nav class="sector-board" aria-label="사업 분야 선택">
-        ${SECTORS.map((sector) => {
-          const event = getEvent(gameState.year, sector.id);
-          const complete = Boolean(gameState.completed[sector.id]);
-          const active = activeSectorId === sector.id;
-          return `<button class="sector-tile ${active ? "is-active" : ""} ${complete ? "is-complete" : ""}" type="button" data-action="select-sector" data-sector="${sector.id}" style="--sector-color:${sector.color}" aria-pressed="${active}" ${gameState.currentOutcome ? "disabled" : ""}>
-            <span class="sector-tile-top"><span class="sector-icon">${sector.icon}</span><span class="sector-state">${complete ? "✓ 대응 완료" : getSectorStatus(gameState, sector)}</span></span>
-            <strong>${sector.name}</strong><span class="sector-value">${sector.metric} <b>${gameState.metrics[sector.id]}</b></span>
-            <span class="sector-issue">${escapeHtml(event.title)}</span>
-          </button>`;
-        }).join("")}
-      </nav>
-    `;
-  }
-
   function renderMetricStrip(gameState) {
-    return `<div class="support-strip">
-      <span class="support-heading">국가 공통 기반</span>
-      <span>현지 운영 역량 <b>${gameState.supportMetrics.localCapacity}</b></span>
-      <span>포용성 <b>${gameState.supportMetrics.inclusion}</b></span>
-      <span>공공 신뢰 <b>${gameState.supportMetrics.publicTrust}</b></span>
-      <span>외부 의존 <b>${gameState.supportMetrics.externalDependence}</b></span>
-      <span>국제협력 기반 <b>${gameState.supportMetrics.internationalCooperation}</b></span>
-    </div>`;
+    return `<section class="support-strip" aria-label="국가 운영과 협력 지표">
+      <h2>국가 운영 기반</h2>
+      <p class="dashboard-hint">각 수치는 서로 다른 역할을 나타냅니다.</p>
+      <ul>${Object.entries(SUPPORT_METRIC_LABELS).map(([id, label]) => {
+        const delta = getLatestMetricDelta(gameState, id);
+        const inverse = id === "externalDependence";
+        const positive = delta === 0 ? "" : (delta > 0) !== inverse ? "is-positive" : "is-negative";
+        return `<li title="${METRIC_DESCRIPTIONS[id]}"><span><strong>${label}</strong><small>${METRIC_DESCRIPTIONS[id]}</small></span><b>${gameState.supportMetrics[id]}<small>/100</small></b><em class="${positive}">${delta ? formatDelta(delta) : "—"}</em></li>`;
+      }).join("")}</ul>
+    </section>`;
   }
 
   function renderChoiceCard(gameState, event, choice) {
     const selected = gameState.completed[event.sector]?.choiceId === choice.id;
-    const locked = Boolean(gameState.completed[event.sector]) || Boolean(gameState.currentOutcome);
+    const locked = Boolean(gameState.completed[event.sector]) ||
+      Boolean(gameState.currentOutcome) ||
+      Boolean(gameState.currentNegotiationResult);
     const cost = getChoiceCost(gameState, choice);
     const cashShort = cost > gameState.yearRemaining || cost > gameState.totalRemaining;
     const capacityShort = choice.effort + getReservedAdminCapacity(gameState) > gameState.administrativeRemaining;
@@ -1826,22 +1962,30 @@
     const maintenance = choice.approach === "infrastructure" && cost > 0
       ? Math.max(1, Math.ceil(cost * 0.1))
       : 0;
-    const links = Object.entries(preview.effects).filter(([id, delta]) => delta !== 0);
+    const links = Object.entries(preview.effects).filter(([, delta]) => delta !== 0);
+    const afterBudget = gameState.yearRemaining - cost;
+    const afterAdmin = gameState.administrativeRemaining - choice.effort;
+    const riskFactors = riskAssessment.factors.length
+      ? riskAssessment.factors
+      : ["선택지의 운영·참여 방식에 따른 불확실성"];
     return `<article class="strategy-card ${selected ? "strategy-selected" : ""} ${unavailable && !locked ? "strategy-unaffordable" : ""}">
       <div class="strategy-heading"><h3>${escapeHtml(choice.title)}</h3>${selected ? '<span class="selected-tag">선택됨</span>' : ""}</div>
-      <div class="strategy-cost"><span>예산 <strong>${formatMoney(cost)}</strong></span><span>행정력 <strong>${choice.effort}</strong> · ${choice.approach === "evidence" ? "근거" : choice.approach === "infrastructure" ? "확대" : "협력"}</span></div>
-      <p class="strategy-benefit">${escapeHtml(choice.benefit)} · 반복 투자에 따라 추가 효과가 줄 수 있음</p>
-      <p class="strategy-costline"><span>기회비용</span>${escapeHtml(choice.opportunity)}</p>
-      <details class="strategy-risk"><summary>위험과 다른 분야 영향 확인</summary>
-        <p><b>실행 차질 가능성 ${riskAssessment.level} · ${riskAssessment.percent}%</b> · ${escapeHtml(choice.risk)}</p>
-        ${riskAssessment.factors.length ? `<p>위험 요인: ${riskAssessment.factors.map(escapeHtml).join(" · ")}</p>` : ""}
-        <div class="effect-preview">${links.map(([id, delta]) => `<span class="${delta >= 0 ? "effect-up" : "effect-down"}">${SECTORS.find((item) => item.id === id)?.name || "공통 기반"} ${delta > 0 ? "+" : ""}${delta}</span>`).join("")}</div>
-        ${maintenance ? `<p><b>유지관리 약정</b> · 다음 두 해에 연 ${formatMoney(maintenance)}의 운영비가 추가됩니다. 미납 시 시설 성과가 훼손될 수 있습니다.</p>` : ""}
-        <p><b>장기 효과</b> · 효과는 확정되지 않으며 같은 분야의 반복 투자는 점차 효율이 낮아집니다.</p>
-        ${cashShort ? `<p class="unaffordable-note">올해 남은 예산이 부족합니다.</p>` : ""}
-        ${capacityShort ? `<p class="unaffordable-note">올해 남은 행정·현지 인력 여력이 부족합니다.</p>` : ""}
-      </details>
-      <button class="strategy-button" type="button" data-action="choose" data-choice="${choice.id}" data-sector="${event.sector}" ${locked || unavailable ? "disabled" : ""}>
+      <p class="strategy-benefit">${escapeHtml(choice.benefit)}</p>
+      <section class="choice-analysis">
+        <div><h4>예상되는 즉시 효과 <small>계획대로 진행될 때</small></h4><div class="effect-preview">${links.map(([id, delta]) => `<span class="${delta >= 0 ? "effect-up" : "effect-down"}">${getMetricLabel(id)} ${formatDelta(delta)}</span>`).join("") || "<span>지표 변화 없음</span>"}</div></div>
+        <p class="strategy-costline"><strong>부작용·기회비용</strong>${escapeHtml(choice.opportunity)}</p>
+        <div class="risk-summary"><h4>위험요인 <b>${riskAssessment.level} · ${riskAssessment.percent}%</b></h4><p>${escapeHtml(choice.risk)}</p><ul>${riskFactors.map((factor) => `<li>${escapeHtml(factor)}</li>`).join("")}</ul></div>
+        <div><h4>예상되는 장기 효과</h4><div class="effect-preview">${Object.entries({
+          ...(choice.approach === "infrastructure" ? { [event.sector]: 1 } : choice.approach === "partnership" ? { [event.sector]: 2 } : {}),
+          ...Object.fromEntries(Object.entries(SECTOR_LINKS[event.sector]).map(([id, weight]) => [id, Math.round(choice.power * preview.diminishingFactor * weight * 0.35)]))
+        }).filter(([, delta]) => delta !== 0).map(([id, delta]) => `<span class="delayed-impact">${getMetricLabel(id)} ${formatDelta(delta)}</span>`).join("") || "<span>장기 효과 없음</span>"}</div></div>
+        <p class="diminishing-note">같은 분야에 ${preview.repeatCount ? `${preview.repeatCount}년 연속 투자 중이며` : "이전 연도 연속 투자가 없어"} 이번 추가 효과의 ${Math.round(preview.diminishingFactor * 100)}%를 반영합니다.</p>
+        ${maintenance ? `<p class="maintenance-note">시설 유지관리: 다음 두 해 동안 연 ${formatMoney(maintenance)} 추가</p>` : ""}
+      </section>
+      ${cashShort ? `<p class="unaffordable-note">예산 부족: 올해 ${formatMoney(cost)} 필요, 현재 ${formatMoney(gameState.yearRemaining)} 보유</p>` : ""}
+      ${capacityShort ? `<p class="unaffordable-note">행정력 부족: 최소 ${choice.effort + getReservedAdminCapacity(gameState)} 필요, 현재 ${gameState.administrativeRemaining} 보유</p>` : ""}
+      <div class="decision-resource-preview"><span>정책 실행 자원 <b>${formatMoney(cost)} · 행정력 ${choice.effort}</b></span><span>실행 후 <b>${formatMoney(afterBudget)} · 행정력 ${afterAdmin}</b></span></div>
+      <button class="strategy-button" type="button" data-action="choose" data-choice="${choice.id}" data-sector="${event.sector}" ${locked || unavailable || gameState.pendingYearEvents?.length ? "disabled" : ""}>
         ${selected ? "대응 완료" : cashShort ? "예산 부족" : capacityShort ? "행정력 부족" : "이 정책 실행하기"}
       </button>
     </article>`;
@@ -1849,7 +1993,7 @@
 
   function renderNewsItem(news) {
     return `<article class="live-item">
-      <div class="live-meta"><span>${news.kind === "policy" ? "정책 현장" : news.kind === "shock" ? "국가 뉴스" : "특별 보도"} · YEAR ${news.year}</span><span class="live-label">LUMERIA LIVE</span></div>
+      <div class="live-meta"><span>${news.kind === "policy" ? "정책 현장" : news.kind === "shock" ? "국가 뉴스" : "특별 보도"} · ${news.year}년 차</span><span class="live-label">LUMERIA LIVE</span></div>
       <h3>${escapeHtml(news.headline)}</h3><p>${escapeHtml(news.body)}</p>
       ${news.comments?.length ? `<div class="live-comments">${news.comments.map((comment) => `<blockquote class="live-comment ${comment.sentiment}"><strong>${escapeHtml(comment.author)}</strong><span>${escapeHtml(comment.text)}</span></blockquote>`).join("")}</div>` : ""}
     </article>`;
@@ -1884,51 +2028,101 @@
     </section>`;
   }
 
+  function renderPendingYearEvents(gameState) {
+    if (!gameState.pendingYearEvents?.length) return "";
+    return `<section class="year-event-notice" aria-live="assertive">
+      <h2>새해에 발생한 변화</h2>
+      <p>아래 변화는 이미 국가 지표와 집단 평가에 반영됐습니다. 내용을 확인하면 올해 정책을 선택할 수 있습니다.</p>
+      ${gameState.pendingYearEvents.map((item) => {
+        const effects = Object.entries(item.effects || {}).filter(([, delta]) => delta !== 0);
+        const groupChanges = Object.entries(item.stakeholderChanges || {}).filter(([, delta]) => delta !== 0);
+        return `<article class="year-event-item">
+          <h3>${escapeHtml(item.name)}</h3><p>${escapeHtml(item.body)}</p>
+          <div class="outcome-effects">${effects.map(([id, delta]) => `<span class="${delta > 0 ? "effect-up" : "effect-down"}">${getMetricLabel(id)} ${formatDelta(delta)}</span>`).join("") || "<span>지표 변화 없음</span>"}${groupChanges.map(([id, delta]) => `<span class="${delta > 0 ? "effect-up" : "effect-down"}">${STAKEHOLDERS.find((group) => group.id === id)?.name || id} ${formatDelta(delta)}</span>`).join("")}</div>
+          ${item.comments?.length ? `<div class="event-comments">${item.comments.slice(0, 3).map((comment) => `<blockquote><strong>${escapeHtml(comment.author)}</strong><span>${escapeHtml(comment.text)}</span></blockquote>`).join("")}</div>` : ""}
+        </article>`;
+      }).join("")}
+      <button class="primary-button" type="button" data-action="acknowledge-events">내용을 확인하고 올해 정책 선택하기</button>
+    </section>`;
+  }
+
   function renderDevelopmentMap(gameState) {
     return `<section class="development-status-board" aria-label="루메리아 분야별 현황판">
-      <div class="story-section-heading"><span>루메리아 국가 현황판</span><small>연도 시작 대비 변화</small></div>
+      <div class="story-section-heading"><span>분야별 현황</span><small>선택하면 해당 정책으로 이동</small></div>
       <div class="status-sector-list">
         ${SECTORS.map((sector) => {
           const value = gameState.metrics[sector.id];
-          const delta = value - gameState.yearStartMetrics[sector.id];
-          const status = delta > 1 ? "개선" : delta < -1 ? "악화" : "정체";
-          const statusIcon = delta > 1 ? "▲" : delta < -1 ? "▼" : "—";
-          const statusClass = delta > 1 ? "up" : delta < -1 ? "down" : "steady";
-          return `<article class="status-sector status-${statusClass}" style="--sector-color:${sector.color}">
-            <span class="status-sector-icon">${sector.icon}</span>
-            <div class="status-sector-copy"><strong>${sector.name}</strong><span>개발 지수</span></div>
-            <div class="status-sector-value"><b>${value}</b><small>${statusIcon} ${delta > 0 ? "+" : ""}${delta} · ${status}</small></div>
-            <div class="status-track" aria-label="${sector.name} 지수 ${value}/100"><i style="width:${value}%"></i></div>
-          </article>`;
+          const delta = getLatestMetricDelta(gameState, sector.id);
+          const complete = Boolean(gameState.completed[sector.id]);
+          const selected = activeSectorId === sector.id;
+          const event = getEvent(gameState.year, sector.id);
+          const choices = event.choices;
+          const mostLikelyRisk = Math.max(...choices.map((choice) => getRiskAssessment(gameState, event, choice).percent));
+          const riskLabel = value < 35 ? "수준 낮음" : `${mostLikelyRisk}%까지 실행 차질 위험`;
+          const changeClass = delta > 0 ? "is-positive" : delta < 0 ? "is-negative" : "";
+          return `<button class="status-sector ${selected ? "is-selected" : ""} ${complete ? "is-complete" : ""}" type="button" data-action="select-sector" data-sector="${sector.id}" style="--sector-color:${sector.color}" aria-pressed="${selected}" ${gameState.currentOutcome || gameState.currentNegotiationResult || gameState.pendingYearEvents?.length ? "disabled" : ""}>
+            <span class="status-sector-icon" aria-hidden="true">${sector.icon}</span>
+            <span class="status-sector-copy"><strong>${sector.name}</strong><small>${escapeHtml(event.region)}</small></span>
+            <span class="status-sector-value"><b>${value}<small>/100</small></b><em class="${changeClass}">${delta ? formatDelta(delta) : "—"}</em></span>
+            <span class="status-track" aria-hidden="true"><i style="width:${value}%"></i></span>
+            <span class="status-sector-footer"><span>${complete ? "✓ 올해 대응 완료" : getSectorStatus(gameState, sector)}</span><small>위험 ${riskLabel}</small></span>
+          </button>`;
         }).join("")}
       </div>
+    </section>`;
+  }
+
+  function getStakeholderRelation(value) {
+    return STAKEHOLDER_RELATIONS.find((relation) => value >= relation.min).label;
+  }
+
+  function renderStakeholderBoard(gameState) {
+    return `<section class="stakeholder-board" aria-label="이해관계자 평가">
+      <h2>이해관계자 반응</h2>
+      <p class="dashboard-hint">최근 정책 이후 평가 변화 · 최대 100점</p>
+      <ul>${STAKEHOLDERS.map((group) => {
+        const value = gameState.stakeholders[group.id];
+        const decision = getLatestStakeholderDecision(gameState, group.id);
+        const delta = decision?.stakeholderChanges?.[group.id] || 0;
+        const reason = decision?.stakeholderReasons?.[group.id] || "아직 이 집단의 평가를 바꾼 정책이 없습니다.";
+        return `<li><div class="stakeholder-line"><strong>${group.name}</strong><b>${value}<small>/100</small></b><em class="${delta > 0 ? "is-positive" : delta < 0 ? "is-negative" : ""}">${delta ? formatDelta(delta) : "—"}</em></div><div class="stakeholder-track"><i style="width:${value}%"></i></div><small>${getStakeholderRelation(value)} · ${escapeHtml(reason)}</small></li>`;
+      }).join("")}</ul>
     </section>`;
   }
 
   function renderOutcome(gameState, event) {
     const outcome = gameState.currentOutcome;
     if (!outcome) return "";
-    const changes = Object.entries(outcome.effects).filter(([, delta]) => delta !== 0);
+    const changes = Object.entries(outcome.metricChanges || {}).filter(([, delta]) => delta !== 0);
     const groupChanges = Object.entries(outcome.stakeholderChanges)
       .filter(([, delta]) => delta !== 0)
       .sort((a, b) => Math.abs(b[1]) - Math.abs(a[1]));
     const statusLabel = outcome.status === "failed" ? "사업 실패" : outcome.status === "partial" ? "부분 성과" : "계획대로 진행";
-    return `<section class="outcome-panel compact-outcome" aria-live="polite">
+    return `<section class="outcome-panel" aria-live="polite">
       <div class="outcome-title"><span class="outcome-status outcome-${outcome.status}">${statusLabel} · 차질 위험 ${outcome.riskPercent}%</span><strong>${escapeHtml(outcome.choiceTitle)}</strong></div>
       <div class="outcome-quick-grid">
-        <div><span>집행 예산</span><strong>${formatMoney(outcome.cost)}</strong></div>
-        <div><span>사용한 행정력</span><strong>${outcome.effort}</strong></div>
-        <div><span>핵심 반응</span><strong>${escapeHtml(outcome.residentReaction)}</strong></div>
+        <div><span>집행 예산</span><strong>${formatMoney(outcome.cost)}</strong><small>올해 ${formatMoney(gameState.yearRemaining)} 남음</small></div>
+        <div><span>사용 행정력</span><strong>${outcome.effort}</strong><small>현재 ${gameState.administrativeRemaining} 남음</small></div>
+        <div><span>현장 반응</span><strong>${escapeHtml(outcome.residentReaction)}</strong></div>
       </div>
       ${outcome.failureCause ? `<p class="failure-cause">차질 원인: ${escapeHtml(outcome.failureCause)}${outcome.status === "failed" ? " · 집행 비용은 되돌아오지 않습니다." : ""}</p>` : ""}
-      ${groupChanges.length ? `<div class="stakeholder-reactions"><strong>주요 집단 반응</strong>${groupChanges.slice(0, 2).map(([id, delta]) => `<span class="${delta > 0 ? "effect-up" : "effect-down"}">${STAKEHOLDERS.find((group) => group.id === id)?.name || id} ${delta > 0 ? "+" : ""}${delta}</span>`).join("")}</div>` : ""}
-      <details class="outcome-details"><summary>상세 지표·지연 효과·유지관리 보기</summary>
-        <div class="outcome-effects"><strong>확인된 변화</strong>${changes.map(([key, delta]) => `<span class="${delta > 0 ? "effect-up" : "effect-down"}">${key === outcome.sector ? "주 분야 · " : "파급 · "}${SECTORS.find((item) => item.id === key)?.name || ({ localCapacity: "현지 역량", inclusion: "포용성", publicTrust: "공공 신뢰", externalDependence: "외부 의존" }[key] || key)} ${delta > 0 ? "+" : ""}${delta}</span>`).join("")}</div>
-        <div class="outcome-effects"><strong>예상 지연 효과</strong>${Object.entries(outcome.delayedEffects).filter(([, delta]) => delta !== 0).map(([key, delta]) => `<span class="delayed-impact">${SECTORS.find((item) => item.id === key)?.name || ({ localCapacity: "현지 역량", inclusion: "포용성", publicTrust: "공공 신뢰" }[key] || key)} ${delta > 0 ? "+" : ""}${delta}</span>`).join("")}</div>
-        ${outcome.maintenanceAnnualCost ? `<p class="maintenance-note">향후 2년간 연 ${formatMoney(outcome.maintenanceAnnualCost)}의 유지관리 비용이 생겼습니다.</p>` : ""}
-        ${outcome.synergy ? `<p class="synergy-note">이전 연도 다른 대응 방식과 이어져 추가 효과가 발생했습니다.</p>` : ""}
-        <div class="stakeholder-details"><strong>이해관계자 평가</strong><div>${STAKEHOLDERS.map((group) => `<span>${group.name} <b>${gameState.stakeholders[group.id]}</b></span>`).join("")}</div></div>
-      </details>
+      <div class="outcome-section">
+        <h3>실제로 반영된 지표 변화</h3>
+        <div class="outcome-effects">${changes.map(([key, delta]) => `<span class="${delta > 0 ? "effect-up" : "effect-down"}">${getMetricLabel(key)} ${formatDelta(delta)}</span>`).join("") || "<span>지표 변화 없음</span>"}</div>
+      </div>
+      <div class="outcome-section">
+        <h3>이해관계자 평가 변화</h3>
+        <div class="outcome-stakeholders">${groupChanges.map(([id, delta]) => {
+          const group = STAKEHOLDERS.find((item) => item.id === id);
+          return `<article><strong>${group.name}</strong><b>${gameState.stakeholders[id]}/100 <em class="${delta > 0 ? "is-positive" : "is-negative"}">${formatDelta(delta)}</em></b><small>${escapeHtml(outcome.stakeholderReasons?.[id] || "정책 방식에 따른 반응")}</small></article>`;
+        }).join("") || "<p>평가 변화가 없습니다.</p>"}</div>
+      </div>
+      <div class="outcome-section">
+        <h3>다음 연도에 반영될 변화</h3>
+        <div class="outcome-effects">${Object.entries(outcome.delayedEffects).filter(([, delta]) => delta !== 0).map(([key, delta]) => `<span class="delayed-impact">${getMetricLabel(key)} ${formatDelta(delta)}</span>`).join("") || "<span>예정된 지연 효과 없음</span>"}</div>
+        ${outcome.maintenanceAnnualCost ? `<p class="maintenance-note">시설 유지관리: 다음 두 해 동안 연 ${formatMoney(outcome.maintenanceAnnualCost)}</p>` : ""}
+        ${outcome.synergy ? `<p class="synergy-note">이전 연도 다른 대응 방식과 연결된 추가 효과가 반영됐습니다.</p>` : ""}
+      </div>
       <div class="outcome-action-dock"><span>${Object.keys(gameState.completed).length} / 6 분야 대응</span><button class="primary-button outcome-continue" data-action="finish-outcome">${Object.keys(gameState.completed).length === 6 ? "올해의 변화 확인" : "다음 분야로"} <span aria-hidden="true">→</span></button></div>
     </section>`;
   }
@@ -1938,38 +2132,30 @@
     const sector = SECTORS.find((item) => item.id === activeSectorId);
     const choice = getSelectedChoice(gameState, event);
     return `<section class="incident-panel" style="--sector-color:${sector.color}">
-      <div class="incident-meta"><span>YEAR ${gameState.year} · ${escapeHtml(event.stage)}</span><span class="incident-label">주요 사건</span></div>
+      <div class="incident-meta"><span>${gameState.year}년 차 · ${escapeHtml(event.stage)}</span><span class="incident-label">주요 사건</span></div>
       <div class="incident-title-row"><span class="incident-icon">${sector.icon}</span><div><p>${sector.name} · ${escapeHtml(event.region)}</p><h1>${escapeHtml(event.title)}</h1></div></div>
       <p class="incident-story">${escapeHtml(event.story)}</p>
       <blockquote class="resident-quote"><span>현지 주민의 목소리</span><p>${escapeHtml(event.residentQuote)}</p></blockquote>
       ${renderResidentVoices(gameState, activeSectorId)}
       ${choice ? `<div class="already-chosen"><span>올해 이 분야의 대응을 완료했습니다</span><strong>${escapeHtml(choice.title)}</strong><small>다른 분야를 선택하거나 연간 요약으로 이동하세요.</small></div>` : ""}
       ${renderOutcome(gameState, event)}
-      ${!gameState.completed[activeSectorId] && !gameState.currentOutcome ? `<div class="strategy-heading-row"><h2>대응 전략</h2><span>비용·파급효과·위험을 비교하고 선택하세요.</span></div><div class="strategy-grid">${event.choices.map((item) => renderChoiceCard(gameState, event, item)).join("")}</div>` : ""}
+      ${gameState.pendingYearEvents?.length ? `<p class="policy-blocked-note">새해 주요 변화 내용을 먼저 확인해 주세요.</p>` : ""}
+      ${gameState.currentNegotiationResult ? `<p class="policy-blocked-note">현지 정부 협상 결과를 확인한 뒤 정책을 선택할 수 있습니다.</p>` : ""}
+      ${!gameState.completed[activeSectorId] && !gameState.currentOutcome && !gameState.currentNegotiationResult ? `<div class="strategy-heading-row"><h2>대응 전략</h2><span>비용·파급효과·위험을 비교하고 선택하세요.</span></div><div class="strategy-grid">${event.choices.map((item) => renderChoiceCard(gameState, event, item)).join("")}</div>` : ""}
     </section>`;
   }
 
   function renderYearForces(gameState) {
-    const labels = {
-      water: "식수 및 위생",
-      education: "교육",
-      health: "보건 및 의료",
-      agriculture: "농업 및 식량",
-      economy: "경제 및 산업",
-      climate: "기후 및 환경",
-      localCapacity: "현지 운영 역량"
-    };
     if (!gameState.yearForces.length && !gameState.annualMaintenanceDue) {
-      return `<p class="year-forces-note">올해는 확인된 외부 충격이 없습니다. 기본적인 시설 노후화와 자연 변화는 진행 중입니다.</p>`;
+      return "";
     }
-    const maintenanceNote = gameState.annualMaintenanceDue
-      ? `유지관리 ${formatMoney(gameState.maintenancePaid)} 납부 / ${formatMoney(gameState.annualMaintenanceDue)} 청구`
-      : "";
-    return `    <details class="year-forces"><summary>${gameState.yearConditions.shockLabel || "자연 변화·운영비"} · ${gameState.yearForces.length}개 변화${gameState.maintenanceFailures.length ? ` · 유지관리 미납 ${gameState.maintenanceFailures.length}건` : ""}</summary>
-      <p>${gameState.yearForces.map(({ target, delta, cause }) => `${labels[target] || target} ${delta > 0 ? "+" : ""}${delta}${cause ? ` (${cause})` : ""}`).join(" · ") || "지표 변화 없음"}</p>
-      ${gameState.yearConditions.specialEvent ? `<p>${escapeHtml(gameState.yearConditions.specialEvent.name)}: ${escapeHtml(gameState.yearConditions.specialEvent.body)}</p>` : ""}
-      ${maintenanceNote ? `<p>${maintenanceNote}</p>` : ""}
-    </details>`;
+    return `<section class="year-forces">
+      <h2>올해 외부 변화</h2>
+      ${gameState.yearConditions.shockLabel ? `<strong>${escapeHtml(gameState.yearConditions.shockLabel)}</strong>` : ""}
+      <ul>${gameState.yearForces.map(({ target, delta, cause }) => `<li>${getMetricLabel(target)} <b class="${delta > 0 ? "is-positive" : "is-negative"}">${formatDelta(delta)}</b>${cause ? ` <small>${escapeHtml(cause)}</small>` : ""}</li>`).join("")}</ul>
+      ${gameState.maintenanceFailures.length ? `<p class="failure-cause">유지관리 미납 ${gameState.maintenanceFailures.length}건으로 관련 지표가 낮아졌습니다.</p>` : ""}
+      ${gameState.annualMaintenanceDue ? `<p>유지관리 ${formatMoney(gameState.maintenancePaid)} 납부 / ${formatMoney(gameState.annualMaintenanceDue)} 청구</p>` : ""}
+    </section>`;
   }
 
   function getAnnualHeadline(gameState, summary) {
@@ -2002,7 +2188,7 @@
     return `<section class="resident-year-section">
       <div class="story-section-heading"><span>올해 달라진 삶</span><small>선택·지표·집단별 평가를 반영한 주민 서사</small></div>
       <div class="resident-year-grid">${featured.map(({ resident, update }) => `<article class="resident-year-card arc-${update.arc}">
-        <div><strong>${resident.name}</strong><span>${resident.job}</span><b>Y${year} · ${update.arc === "growing" ? "성장" : update.arc === "strained" ? "어려움" : "혼합된 변화"}</b></div>
+        <div><strong>${resident.name}</strong><span>${resident.job}</span><b>${year}년 차 · ${update.arc === "growing" ? "성장" : update.arc === "strained" ? "어려움" : "혼합된 변화"}</b></div>
         <p>${escapeHtml(update.summary)}</p><small>관련 정책: ${escapeHtml(update.decision)}</small>
       </article>`).join("")}</div>
       <details class="resident-all-updates"><summary>8명의 주민 모두 보기</summary><div>${updates.map(({ resident, update }) => `<p><b>${resident.name} · ${escapeHtml(resident.region)}</b> — ${escapeHtml(update.summary)}</p>`).join("")}</div></details>
@@ -2010,18 +2196,38 @@
   }
 
   function renderGovernmentNegotiation(gameState) {
+    const result = gameState.currentNegotiationResult;
+    const inGame = gameState.phase === "game";
+    if (result) {
+      return `<section class="government-negotiation negotiation-result" aria-live="polite">
+        <h2>협상 결과</h2><h3>${escapeHtml(result.choiceTitle)}</h3>
+        <p>집행 ${formatMoney(result.cost)} · 행정력 ${result.effort}</p>
+        <h4>실제로 반영된 변화</h4>
+        <div class="outcome-effects">${Object.entries(result.metricChanges).map(([id, delta]) => `<span class="${delta > 0 ? "effect-up" : "effect-down"}">${getMetricLabel(id)} ${formatDelta(delta)}</span>`).join("") || "<span>지표 변화 없음</span>"}</div>
+        <h4>이해관계자 반응</h4>
+        <div class="outcome-effects">${Object.entries(result.stakeholderChanges).map(([id, delta]) => `<span class="${delta > 0 ? "effect-up" : "effect-down"}">${STAKEHOLDERS.find((group) => group.id === id)?.name || id} ${formatDelta(delta)}</span>`).join("") || "<span>평가 변화 없음</span>"}</div>
+        ${inGame ? '<button class="primary-button" type="button" data-action="acknowledge-negotiation">협상 결과 확인</button>' : ""}
+      </section>`;
+    }
     const negotiation = getGovernmentNegotiation(gameState);
     if (!negotiation) return "";
     return `<section class="government-negotiation">
-      <div class="story-section-heading"><span>현지 정부와의 협상</span><small>매년 최대 한 번 · 필수 의사결정이 아닌 선택 가능 이벤트</small></div>
+      <div class="story-section-heading"><span>현지 정부와의 협상</span><small>${inGame ? "선택 사항 · 세 분야 대응 후 · 올해 최대 한 번" : "선택 가능한 협상 · 올해 최대 한 번"}</small></div>
       <h2>${escapeHtml(negotiation.title)}</h2>
-      <div class="negotiation-grid">${negotiation.choices.map((choice) => `
-        <article>
+      <div class="negotiation-grid">${negotiation.choices.map((choice) => {
+        const requiredEffort = choice.effort + (inGame ? getReservedAdminCapacity(gameState) : 0);
+        const cashShort = choice.cost > gameState.yearRemaining || choice.cost > gameState.totalRemaining;
+        const capacityShort = requiredEffort > gameState.administrativeRemaining;
+        const unavailable = cashShort || capacityShort;
+        return `<article class="${unavailable ? "is-unavailable" : ""}">
           <h3>${escapeHtml(choice.title)}</h3>
           <p>${escapeHtml(choice.note)}</p>
-          <div><span>예산 ${formatMoney(choice.cost)}</span><span>행정력 ${choice.effort}</span></div>
-          <button class="secondary-button" data-action="government-choice" data-negotiation="${negotiation.id}" data-choice="${choice.id}" ${choice.cost > gameState.yearRemaining || choice.effort > gameState.administrativeRemaining ? "disabled" : ""}>이 방향 협의하기</button>
-        </article>`).join("")}</div>
+          <div class="negotiation-resources"><span>필요 예산 <b>${formatMoney(choice.cost)}</b> · 보유 ${formatMoney(gameState.yearRemaining)}</span><span>협상 소모 <b>${choice.effort}</b> · 정책 여력 포함 필요 ${requiredEffort} · 현재 ${gameState.administrativeRemaining}</span></div>
+          ${cashShort ? `<p class="unaffordable-note">예산이 부족합니다. 연간 잔액 ${formatMoney(gameState.yearRemaining)}, 전체 잔액 ${formatMoney(gameState.totalRemaining)}</p>` : ""}
+          ${capacityShort ? `<p class="unaffordable-note">행정력이 부족합니다. 예약 여력을 포함해 ${requiredEffort} 필요, 현재 ${gameState.administrativeRemaining}</p>` : ""}
+          <button class="secondary-button" data-action="government-choice" data-negotiation="${negotiation.id}" data-choice="${choice.id}" ${unavailable ? "disabled" : ""}>이 방향으로 협의하기</button>
+        </article>`;
+      }).join("")}</div>
     </section>`;
   }
 
@@ -2029,13 +2235,13 @@
     const summary = gameState.yearOutcomes.at(-1);
     app.innerHTML = `<section class="year-summary screen">
       ${renderHeader()}
-      <div class="summary-kicker">YEAR ${summary.year} / DEVELOPMENT REVIEW</div>
-      <h1><span>LUMERIA LIVE 연말 특집</span>${escapeHtml(getAnnualHeadline(gameState, summary))}</h1>
+      <div class="summary-kicker">연도 ${summary.year} / 5 · 연말 점검</div>
+      <h1><span>루메리아 현장 소식</span>${escapeHtml(getAnnualHeadline(gameState, summary))}</h1>
       <p class="summary-lede">${escapeHtml(summary.description)}</p>
       <div class="summary-stats">
         <div><span>올해 집행</span><strong>${formatMoney(summary.spent)}</strong></div>
         <div><span>올해 유지관리</span><strong>${formatMoney(summary.maintenancePaid)}</strong><small>${summary.maintenanceFailures.length ? `미납 ${summary.maintenanceFailures.length}건 · 관련 지표 하락` : `청구 ${formatMoney(summary.annualMaintenanceDue)}`}</small></div>
-        <div><span>남은 전체 예산</span><strong>${formatMoney(gameState.totalRemaining)}</strong></div>
+        <div><span>올해 남은 예산</span><strong>${formatMoney(gameState.yearRemaining)}</strong><small>5년 전체 잔액 ${formatMoney(gameState.totalRemaining)}</small></div>
       </div>
       <div class="summary-impact-grid">
         <article><span>가장 개선된 지표</span><strong>${escapeHtml(summary.best)}</strong></article>
@@ -2046,37 +2252,43 @@
       ${renderGovernmentNegotiation(gameState)}
       ${renderResidentYearUpdates(gameState, summary.year)}
       <section class="summary-decisions"><h2>여섯 분야 대응 기록</h2><div>${summary.decisions.map((item) => `<span><b>${escapeHtml(item.sector)}</b>${escapeHtml(item.title)}<small>${formatMoney(item.cost)}</small></span>`).join("")}</div></section>
-      <p class="summary-note">미사용 연간 한도 ${formatMoney(summary.expiredAllocation)}는 소멸하며 다음 해 한도에 더해지지 않습니다. 외부 충격·시설 노후화·유지관리 비용은 선택과 관계없이 일부 지표를 바꿀 수 있습니다.</p>
+      <p class="summary-note">미사용 연간 예산 ${formatMoney(summary.expiredAllocation)}는 다음 해로 이월되지 않습니다. 다음 해에도 최대 100억 원이 새로 배정되며, 실제 지출만 5년 전체 예산에서 차감됩니다.</p>
+      <p class="summary-note">외부 충격·시설 노후화·유지관리 비용은 선택과 관계없이 일부 지표를 바꿀 수 있습니다.</p>
       <p class="summary-note">지표와 정책 간 효과는 가상의 교육용 규칙이며 실제 개발사업의 효과를 예측하지 않습니다.</p>
-      <div class="summary-action-dock"><span>연도 ${summary.year} / 5 완료</span><button class="primary-button summary-next" data-action="continue-year">${gameState.year === 5 ? "당신이 만든 5년의 변화 보기" : `YEAR ${gameState.year + 1}로 이동`} <span aria-hidden="true">→</span></button></div>
+      <div class="summary-action-dock"><span>연도 ${summary.year} / 5 완료</span><button class="primary-button summary-next" data-action="continue-year">${gameState.currentNegotiationResult ? "협상 결과 확인 후 계속" : gameState.year === 5 ? "5년 사업 결과 확인" : `${gameState.year + 1}년 차로 이동`} <span aria-hidden="true">→</span></button></div>
       ${renderFooter()}
     </section>`;
   }
 
   function renderGame() {
     const gameState = stateRef.current;
-    const event = getEvent(gameState.year, activeSectorId);
-    const remaining = SECTORS.filter((sector) => !gameState.completed[sector.id]);
-    if (!gameState.completed[activeSectorId] && remaining.length === 0) activeSectorId = SECTORS[0].id;
+    if (!gameState.completed[activeSectorId] && Object.keys(gameState.completed).length === SECTORS.length) activeSectorId = SECTORS[0].id;
     app.innerHTML = `<section class="screen game-screen">
       ${renderHeader()}
-      <header class="game-heading"><div><p class="eyebrow">NATIONAL DEVELOPMENT PARTNERSHIP</p><h1>루메리아 개발협력 상황실</h1></div><span class="role-badge">대한민국 개발협력 사업팀 책임자</span></header>
+      <header class="game-heading">
+        <div class="game-year-heading"><p class="eyebrow">루메리아 개발협력 상황실 · 현재 연도</p><h1>연도 ${gameState.year}<span> / 5</span></h1><h2>${STAGES[gameState.year - 1]}</h2></div>
+        <div class="year-progress" aria-label="5년 중 ${gameState.year}년 차">
+          ${STAGES.map((stage, index) => `<span class="${index + 1 <= gameState.year ? "is-current" : ""}" title="${escapeHtml(stage)}"></span>`).join("")}
+          <small>${gameState.year}년 차 · 5년 계획</small>
+        </div>
+        <span class="role-badge">대한민국 개발협력 사업팀 책임자</span>
+      </header>
       ${renderTopStatus(gameState)}
-      ${renderSectorCards(gameState)}
-      ${renderMetricStrip(gameState)}
       <div class="game-stage-layout">
         <aside class="stage-sidebar">
           ${renderDevelopmentMap(gameState)}
-          <div class="stage-card"><span>현재 발전 단계</span><strong>0${gameState.year} / 05</strong><p>${STAGES[gameState.year - 1]}</p></div>
-          <div class="stage-card"><span>이번 연도 계획</span><strong>${Object.keys(gameState.completed).length} / 6 대응</strong><p>${remaining.length ? `${remaining.length}개 분야의 선택이 남았습니다.` : "여섯 분야의 대응을 마쳤습니다."}</p></div>
-          <div class="budget-rail"><span>연간 예산 사용</span><div class="progress-track"><i style="width:${gameState.yearAllocation ? ((gameState.yearAllocation - gameState.yearRemaining) / gameState.yearAllocation) * 100 : 100}%"></i></div><b>${formatMoney(gameState.yearAllocation - gameState.yearRemaining)} 사용</b></div>
-          <div class="admin-rail"><span>올해 행정 여력</span><b>${gameState.administrativeRemaining} / ${gameState.administrativeCapacity}</b></div>
+          ${renderMetricStrip(gameState)}
+          ${renderStakeholderBoard(gameState)}
           ${renderYearForces(gameState)}
           ${gameState.annualMaintenanceDue ? `<p class="maintenance-note">필수 유지관리 ${formatMoney(gameState.maintenancePaid)} 납부 / ${formatMoney(gameState.annualMaintenanceDue)} 청구</p>` : ""}
           ${gameState.lastCarryover.length ? `<p class="carryover-inline">이전 결정의 지연 효과 ${gameState.lastCarryover.length}건이 반영됐습니다.</p>` : ""}
           ${notice ? `<p class="ui-notice" role="status">${escapeHtml(notice)}</p>` : ""}
         </aside>
-        <main class="incident-main">${renderCurrentIncident(gameState)}</main>
+        <main class="incident-main">
+          ${renderPendingYearEvents(gameState)}
+          ${renderGovernmentNegotiation(gameState)}
+          ${renderCurrentIncident(gameState)}
+        </main>
       </div>
       ${renderFooter()}
     </section>`;
@@ -2102,7 +2314,7 @@
     const ties = type.axes.filter((axis) => Math.abs(axis.firstPercent - axis.secondPercent) <= 10).map((axis) => axis.firstLabel);
     return `<div class="result-narrative">
       <span class="result-narrative-icon">${type.icon}</span>
-      <div><span class="result-eyebrow">YOUR DEVELOPMENT STRATEGY</span><div class="type-code">${type.code}</div><h1>${type.name}</h1><p class="type-motto">${type.motto}</p>
+      <div><span class="result-eyebrow">나의 개발 전략</span><div class="type-code">${type.code}</div><h1>${type.name}</h1><p class="type-motto">${type.motto}</p>
         <p class="type-caveat">선택 기록에서 나타난 전략 경향입니다. 실제 MBTI나 심리검사가 아니며 성격을 진단하지 않습니다.${ties.length ? ` ${ties.join("·")} 축은 선택 근거가 비슷해 균형 성향에 가깝습니다.` : ""}</p>
       </div>
     </div>`;
@@ -2122,7 +2334,7 @@
 
   function renderStakeholderResults(narrative, gameState) {
     return `<section class="stakeholder-result-panel">
-      <div><span class="result-eyebrow">STAKEHOLDER TRUST / GROUPS</span><strong>전체 신뢰 ${gameState.supportMetrics.publicTrust}/100</strong></div>
+      <div><span class="result-eyebrow">이해관계자 신뢰 · 집단별 평가</span><strong>전체 신뢰 ${gameState.supportMetrics.publicTrust}/100</strong></div>
       <p>가장 지지가 높은 집단: ${narrative.strongestStakeholders.map((item) => `${item.name} ${item.end}`).join(" · ")}</p>
       <p class="stakeholder-low">가장 소외된 집단: ${narrative.weakestStakeholders.map((item) => `${item.name} ${item.end}`).join(" · ")}</p>
     </section>`;
@@ -2136,7 +2348,7 @@
         const arcName = latest?.arc === "growing" ? "성장 경로" : latest?.arc === "strained" ? "어려움이 남은 경로" : "혼합된 경로";
         return `<details class="resident-final-card"><summary>${renderResidentAvatar(resident)}<span><b>${resident.name} · ${resident.job}</b><small>${resident.region} · ${arcName}</small></span></summary>
           <div class="resident-profile"><p><b>개인 목표</b> · ${escapeHtml(resident.goal)}</p><p><b>현재 남은 어려움</b> · ${escapeHtml(getResidentCurrentChallenge(resident, narrative.changes))}</p><p><b>중요한 가치</b> · ${escapeHtml(resident.values)}</p><p><b>자신의 강점</b> · ${escapeHtml(resident.strength)}</p>
-            <ol>${resident.history.map((item) => `<li class="arc-${item.arc}"><b>Y${item.year} · ${item.arc === "growing" ? "성장" : item.arc === "strained" ? "어려움" : "혼합된 변화"}</b><span>${escapeHtml(item.summary)}</span><small>${escapeHtml(item.decision)}</small></li>`).join("")}</ol>
+            <ol>${resident.history.map((item) => `<li class="arc-${item.arc}"><b>${item.year}년 차 · ${item.arc === "growing" ? "성장" : item.arc === "strained" ? "어려움" : "혼합된 변화"}</b><span>${escapeHtml(item.summary)}</span><small>${escapeHtml(item.decision)}</small></li>`).join("")}</ol>
           </div>
         </details>`;
       }).join("")}</div>
@@ -2174,14 +2386,14 @@
       <div class="result-topline"><span>당신이 만든 5년의 변화</span><span>${formatMoney(narrative.totalSpent)} 집행 · 잔여 ${formatMoney(gameState.totalRemaining)}</span></div>
       <section class="country-ending ending-${narrative.ending.id}">
         <span class="country-ending-icon">${narrative.ending.icon}</span>
-        <div><span class="result-eyebrow">LUMERIA · COUNTRY ENDING</span><h1>${narrative.ending.name}</h1><p>${escapeHtml(narrative.ending.story)}</p>
+        <div><span class="result-eyebrow">루메리아 · 국가 엔딩</span><h1>${narrative.ending.name}</h1><p>${escapeHtml(narrative.ending.story)}</p>
           <small>${narrative.ending.evidence.map(escapeHtml).join(" · ")} · 국가 엔딩은 개인의 전략 유형과 별도로 판정</small>
         </div>
       </section>
       ${renderResultNarrative(gameState, narrative)}
       <section class="development-ending">
         <span class="ending-icon">${narrative.developmentPath.icon}</span>
-        <div><span class="result-eyebrow">COUNTRY DEVELOPMENT PATH · STRATEGY TYPE와 별도 판정</span><h2>${narrative.developmentPath.name}</h2><p>${narrative.developmentPath.evidence.join(" · ")}. 이 경로는 최종 지표와 집단별 평가를 기준으로 분류했습니다.</p></div>
+        <div><span class="result-eyebrow">국가 발전 경로 · 전략 유형과 별도 판정</span><h2>${narrative.developmentPath.name}</h2><p>${narrative.developmentPath.evidence.join(" · ")}. 이 경로는 최종 지표와 집단별 평가를 기준으로 분류했습니다.</p></div>
       </section>
       <section class="axis-section"><div class="result-section-title"><span>01</span><h2>나의 전략 성향</h2><p>30개의 선택 기록을 네 가지 축으로 정리했습니다.</p></div><div class="axis-grid">${type.axes.map(renderAxisCard).join("")}</div></section>
       <section class="result-section"><div class="result-section-title"><span>02</span><h2>여섯 분야의 변화</h2><p>초기 지수와 5년 후 게임 지수 비교 · 실제 통계 아님</p></div>${renderSectorResults(narrative)}</section>
@@ -2191,14 +2403,14 @@
       </section>
       ${renderResidentFinalStories(narrative)}
       <section class="result-strengths">
-        <article><span class="result-eyebrow">WHAT WENT WELL</span><h2>잘한 점</h2><ul>${wins.slice(0, 3).map((item) => `<li>${item.name} 지수가 ${item.delta} 개선됐습니다.</li>`).join("") || "<li>초기보다 4점 이상 개선된 분야가 없습니다. 피해를 막은 선택이 있어도 지표 회복으로 이어지지 않았습니다.</li>"}<li>${type.strength}</li></ul></article>
-        <article><span class="result-eyebrow">WHAT TO REVISIT</span><h2>악화·미해결 과제</h2><ul>${gaps.slice(0, 3).map((item) => `<li>${item.name} ${item.end}/100, 초기 대비 ${item.delta > 0 ? "+" : ""}${item.delta} ${item.delta < 0 ? "하락" : "· 낮은 수준"}</li>`).join("") || "<li>뚜렷한 지수 하락은 없지만, 개선 폭이 제한적일 수 있습니다.</li>"}${narrative.weakestStakeholders[0].end < 40 ? `<li>${narrative.weakestStakeholders[0].name} 평가가 ${narrative.weakestStakeholders[0].end}/100으로 낮습니다.</li>` : ""}${narrative.failedProjects.length ? `<li>실패 사업 ${narrative.failedProjects.length}건: ${narrative.failedProjects.map((item) => item.eventTitle).slice(0, 2).join(" · ")}</li>` : ""}${narrative.futureMaintenance ? `<li>종료 뒤 유지관리 약정 ${formatMoney(narrative.futureMaintenance)}을 마련해야 합니다.</li>` : ""}<li>${type.weakness}</li></ul></article>
+        <article><span class="result-eyebrow">긍정적 변화</span><h2>잘한 점</h2><ul>${wins.slice(0, 3).map((item) => `<li>${item.name} 지수가 ${item.delta} 개선됐습니다.</li>`).join("") || "<li>초기보다 4점 이상 개선된 분야가 없습니다. 피해를 막은 선택이 있어도 지표 회복으로 이어지지 않았습니다.</li>"}<li>${type.strength}</li></ul></article>
+        <article><span class="result-eyebrow">다시 살펴볼 과제</span><h2>악화·미해결 과제</h2><ul>${gaps.slice(0, 3).map((item) => `<li>${item.name} ${item.end}/100, 초기 대비 ${item.delta > 0 ? "+" : ""}${item.delta} ${item.delta < 0 ? "하락" : "· 낮은 수준"}</li>`).join("") || "<li>뚜렷한 지수 하락은 없지만, 개선 폭이 제한적일 수 있습니다.</li>"}${narrative.weakestStakeholders[0].end < 40 ? `<li>${narrative.weakestStakeholders[0].name} 평가가 ${narrative.weakestStakeholders[0].end}/100으로 낮습니다.</li>` : ""}${narrative.failedProjects.length ? `<li>실패 사업 ${narrative.failedProjects.length}건: ${narrative.failedProjects.map((item) => item.eventTitle).slice(0, 2).join(" · ")}</li>` : ""}${narrative.futureMaintenance ? `<li>종료 뒤 유지관리 약정 ${formatMoney(narrative.futureMaintenance)}을 마련해야 합니다.</li>` : ""}<li>${type.weakness}</li></ul></article>
       </section>
       <section class="decision-reflection"><h2>가장 큰 파급과 기회비용</h2>
-        <article><b>가장 영향력이 컸던 선택</b><span>${narrative.mostInfluentialDecision ? `Y${narrative.mostInfluentialDecision.year} · ${escapeHtml(narrative.mostInfluentialDecision.choiceTitle)} · 실제 반영된 지표·기반 변화량 ${narrative.mostInfluentialDecision.impact}` : "선택 기록이 없습니다."}</span></article>
-        <article><b>가장 큰 자원 부담을 남긴 선택</b><span>${narrative.largestOpportunityCostDecision ? `Y${narrative.largestOpportunityCostDecision.year} · ${escapeHtml(narrative.largestOpportunityCostDecision.choiceTitle)} · ${formatMoney(narrative.largestOpportunityCostDecision.cost)} + 행정력 ${narrative.largestOpportunityCostDecision.effort} · ${escapeHtml(narrative.largestOpportunityCostDecision.opportunity)}` : "선택 기록이 없습니다."}</span></article>
+        <article><b>가장 영향력이 컸던 선택</b><span>${narrative.mostInfluentialDecision ? `${narrative.mostInfluentialDecision.year}년 차 · ${escapeHtml(narrative.mostInfluentialDecision.choiceTitle)} · 실제 반영된 지표·기반 변화량 ${narrative.mostInfluentialDecision.impact}` : "선택 기록이 없습니다."}</span></article>
+        <article><b>가장 큰 자원 부담을 남긴 선택</b><span>${narrative.largestOpportunityCostDecision ? `${narrative.largestOpportunityCostDecision.year}년 차 · ${escapeHtml(narrative.largestOpportunityCostDecision.choiceTitle)} · ${formatMoney(narrative.largestOpportunityCostDecision.cost)} + 행정력 ${narrative.largestOpportunityCostDecision.effort} · ${escapeHtml(narrative.largestOpportunityCostDecision.opportunity)}` : "선택 기록이 없습니다."}</span></article>
       </section>
-      <section class="outlook-panel"><span class="result-eyebrow">AFTER THE PROJECT</span><h2>사업 종료 후 발전 전망</h2><p>${escapeHtml(narrative.outlook)}</p><small>${escapeHtml(narrative.futureNote)}</small></section>
+      <section class="outlook-panel"><span class="result-eyebrow">사업 종료 후 전망</span><h2>사업 종료 후 발전 전망</h2><p>${escapeHtml(narrative.outlook)}</p><small>${escapeHtml(narrative.futureNote)}</small></section>
       ${renderUnlockedAchievements()}
       <div class="result-actions"><button class="primary-button" data-action="back-home">메인 화면으로 돌아가기 <span>⌂</span></button><button class="secondary-button" data-action="view-collection">엔딩·업적 도감 보기</button><button class="secondary-button" data-action="copy-result">결과 텍스트 복사</button><button class="quiet-button" data-action="share-result">결과 공유</button><span class="copy-status" role="status">${escapeHtml(notice)}</span></div>
       <details class="full-report"><summary>상세 사업 결과 보고서 펼치기</summary>
@@ -2206,11 +2418,11 @@
           <section class="report-card"><h2>예산·운영비 사용</h2><p>총 예산 ${formatMoney(TOTAL_BUDGET)} · 집행 ${formatMoney(narrative.totalSpent)} · 잔여 ${formatMoney(gameState.totalRemaining)}</p><p>사업 기간 중 유지관리 ${formatMoney(gameState.yearOutcomes.reduce((sum, item) => sum + item.maintenancePaid, 0))} · 미납 연도 ${gameState.yearOutcomes.reduce((sum, item) => sum + item.maintenanceFailures.length, 0)}건 · 사업 종료 후 약정 ${formatMoney(narrative.futureMaintenance)}</p></section>
           <section class="report-card"><h2>국가 발전 경로 근거</h2><p>${narrative.developmentPath.name}: ${narrative.developmentPath.evidence.join(" · ")}</p><p>최종 분야 평균 ${narrative.developmentPath.average}/100 · 분야 격차 ${narrative.developmentPath.sectorSpread} · 집단 평가 격차 ${narrative.developmentPath.stakeholderSpread}</p></section>
           <section class="report-card"><h2>초기 대비 최종 지표와 집단별 평가</h2>${renderSectorResults(narrative)}<p>공통 기반: 현지 운영 역량 ${gameState.initialSupportMetrics.localCapacity} → ${gameState.supportMetrics.localCapacity}, 포용성 ${gameState.initialSupportMetrics.inclusion} → ${gameState.supportMetrics.inclusion}, 공공 신뢰 ${gameState.initialSupportMetrics.publicTrust} → ${gameState.supportMetrics.publicTrust}, 외부 의존 ${gameState.initialSupportMetrics.externalDependence} → ${gameState.supportMetrics.externalDependence}</p>${narrative.stakeholderResults.map((item) => `<p>${item.name}: ${item.start} → ${item.end} (${item.delta > 0 ? "+" : ""}${item.delta})</p>`).join("")}</section>
-          <section class="report-card"><h2>연도별 선택과 기회비용</h2>${gameState.history.map((item) => `<div class="report-decision"><span>Y${item.year} · ${item.sectorName}</span><div><strong>${escapeHtml(item.choiceTitle)} · ${formatMoney(item.cost)} · 행정력 ${item.effort}</strong><p>결과: ${item.status === "failed" ? "실패" : item.status === "partial" ? "부분 성과" : "진행"} · 위험 ${item.riskPercent}%${item.failureCause ? ` · 원인 ${escapeHtml(item.failureCause)}` : ""}<br>기회비용: ${escapeHtml(item.opportunity)}<br>잠재 위험: ${escapeHtml(item.risk)}</p></div></div>`).join("")}</section>
-          <section class="report-card"><h2>실패·유지관리 기록</h2><p>${narrative.failedProjects.length ? narrative.failedProjects.map((item) => `Y${item.year} ${item.eventTitle}: ${item.cause}`).join(" · ") : "실패로 판정된 사업은 없습니다."}</p><p>${gameState.yearOutcomes.flatMap((item) => item.maintenanceFailures.map((failure) => `Y${item.year} ${failure.label} 유지관리 미납`)).join(" · ") || "사업 기간 중 유지관리 미납은 없었습니다."}</p></section>
+          <section class="report-card"><h2>연도별 선택과 기회비용</h2>${gameState.history.map((item) => `<div class="report-decision"><span>${item.year}년 차 · ${item.sectorName}</span><div><strong>${escapeHtml(item.choiceTitle)} · ${formatMoney(item.cost)} · 행정력 ${item.effort}</strong><p>결과: ${item.status === "failed" ? "실패" : item.status === "partial" ? "부분 성과" : "진행"} · 위험 ${item.riskPercent}%${item.failureCause ? ` · 원인 ${escapeHtml(item.failureCause)}` : ""}<br>기회비용: ${escapeHtml(item.opportunity)}<br>잠재 위험: ${escapeHtml(item.risk)}</p></div></div>`).join("")}</section>
+          <section class="report-card"><h2>실패·유지관리 기록</h2><p>${narrative.failedProjects.length ? narrative.failedProjects.map((item) => `${item.year}년 차 ${item.eventTitle}: ${item.cause}`).join(" · ") : "실패로 판정된 사업은 없습니다."}</p><p>${gameState.yearOutcomes.flatMap((item) => item.maintenanceFailures.map((failure) => `${item.year}년 차 ${failure.label} 유지관리 미납`)).join(" · ") || "사업 기간 중 유지관리 미납은 없었습니다."}</p></section>
           <section class="report-card"><h2>미해결 과제</h2><ul>${narrative.gaps.map((item) => `<li>${item.name}: ${item.end}/100, 초기 대비 ${item.delta > 0 ? "+" : ""}${item.delta}</li>`).join("")}<li>${escapeHtml(narrative.futureNote)}</li></ul></section>
           <section class="report-card"><h2>LUMERIA LIVE 뉴스 아카이브</h2>${gameState.newsFeed.slice(-8).reverse().map(renderNewsItem).join("") || "<p>표시할 뉴스가 없습니다.</p>"}</section>
-          <section class="report-card"><h2>연간 돌발 사건과 국제협력</h2>${gameState.annualEvents.map((item) => `<p>Y${item.year} · ${escapeHtml(item.name)} — ${escapeHtml(item.body)}</p>`).join("") || "<p>특별한 돌발 사건은 기록되지 않았습니다.</p>"}<p>국제협력 기반 ${gameState.initialSupportMetrics.internationalCooperation} → ${gameState.supportMetrics.internationalCooperation}. 협력 제안은 확정 재원이나 자동적인 경제적 이익을 뜻하지 않습니다.</p></section>
+          <section class="report-card"><h2>연간 돌발 사건과 국제협력</h2>${gameState.annualEvents.map((item) => `<p>${item.year}년 차 · ${escapeHtml(item.name)} — ${escapeHtml(item.body)}</p>`).join("") || "<p>특별한 돌발 사건은 기록되지 않았습니다.</p>"}<p>국제협력 기반 ${gameState.initialSupportMetrics.internationalCooperation} → ${gameState.supportMetrics.internationalCooperation}. 협력 제안은 확정 재원이나 자동적인 경제적 이익을 뜻하지 않습니다.</p></section>
           <section class="report-card"><h2>전략 유형 산정 근거</h2><p>선택 기록 ${gameState.history.length}건에서 각 선택지에 지정된 성향 문자를 축별로 집계했습니다. 우세한 문자를 사용해 유형을 결정합니다. 동률이면 무작위 추첨 없이 해당 축의 첫 번째 문자를 표기상 선택하며, 50:50 비율과 균형 성향 안내를 함께 표시합니다.</p><p>유형은 이번 플레이의 선택 경향이며 사업의 성공·실패나 플레이어의 성격을 뜻하지 않습니다.</p></section>
         </div>
       </details>
@@ -2276,7 +2488,17 @@
     const gameState = stateRef.current;
     notice = "";
 
-    if (action === "view-collection") {
+    if (action === "toggle-theme") {
+      saveTheme();
+    } else if (action === "acknowledge-events") {
+      if (gameState?.pendingYearEvents?.length) {
+        stateRef.current = { ...gameState, pendingYearEvents: [] };
+      }
+    } else if (action === "acknowledge-negotiation") {
+      if (gameState?.phase === "game" && gameState.currentNegotiationResult) {
+        stateRef.current = { ...gameState, currentNegotiationResult: null };
+      }
+    } else if (action === "view-collection") {
       showCollection = true;
     } else if (action === "back-home") {
       showCollection = false;
@@ -2326,7 +2548,10 @@
         if (next) activeSectorId = next.id;
       }
     } else if (action === "continue-year") {
-      const result = continueAfterSummary(gameState);
+      const stateAfterAcknowledgement = gameState.currentNegotiationResult
+        ? { ...gameState, currentNegotiationResult: null }
+        : gameState;
+      const result = continueAfterSummary(stateAfterAcknowledgement);
       if (!result.ok) notice = result.error;
       else {
         stateRef.current = result.state;
@@ -2351,7 +2576,7 @@
     if (action === "choose") {
       document.querySelector?.(".outcome-panel")?.scrollIntoView?.({ behavior: "smooth", block: "start" });
     }
-    if (action === "finish-outcome" || action === "select-sector") {
+    if (action === "finish-outcome") {
       document.querySelector?.(".incident-panel")?.scrollIntoView?.({ behavior: "smooth", block: "start" });
     }
   }
@@ -2372,6 +2597,7 @@
   function init() {
     app = document.getElementById("app");
     if (!app) throw new Error("게임 화면을 표시할 #app 요소를 찾을 수 없습니다.");
+    loadTheme();
     configureAnalyticsConsent();
     collection = loadCollection();
     app.addEventListener("click", handleClickWithProgress);
